@@ -1,6 +1,9 @@
 import asyncio
+import subprocess
+import sys
 import time
 import warnings
+from textwrap import dedent
 
 import aiohttp
 import dask
@@ -138,6 +141,54 @@ def test_client_init():
         g = Gateway()
         assert g.proxy_address == "gateway://127.0.0.1:8888"
         assert g._public_address == "https://public.com/dask"
+
+
+@pytest.mark.parametrize("owned_loop", [True, False])
+def test_gateway_finalized_on_its_loop(owned_loop):
+    # Run in a subprocess so a stuck finalizer cannot hang the test suite.
+    code = dedent("""
+        import sys
+        from threading import Event
+
+        from aiohttp import ClientSession
+        from dask_gateway import Gateway
+        from distributed.utils import LoopRunner
+
+        owned_loop = sys.argv[1] == "True"
+        shared_runner = None if owned_loop else LoopRunner()
+        if shared_runner is not None:
+            shared_runner.start()
+
+        gateway = Gateway(
+            "http://127.0.0.1", loop=None if owned_loop else shared_runner.loop
+        )
+        loop = gateway.loop
+
+        async def create_session():
+            return ClientSession()
+
+        session = gateway._session = gateway.sync(create_session)
+        stopped = Event()
+        stop = gateway._loop_runner.stop
+
+        def record_stop():
+            stop()
+            stopped.set()
+
+        gateway._loop_runner.stop = record_stop
+        owners = [gateway]
+        del gateway
+        loop.add_callback(owners.clear)
+
+        assert stopped.wait(10), "gateway cleanup did not finish"
+        assert session.closed
+        assert loop.asyncio_loop.is_running() == (not owned_loop)
+        if shared_runner is not None:
+            shared_runner.stop()
+        """)
+    subprocess.run(
+        [sys.executable, "-c", code, str(owned_loop)], check=True, timeout=30
+    )
 
 
 def test_gateway_proxy_address_infer_port():

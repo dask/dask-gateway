@@ -6,6 +6,7 @@ import os
 import ssl
 import sys
 import tempfile
+import threading
 import traceback
 import warnings
 import weakref
@@ -376,8 +377,18 @@ class Gateway:
             not self.asynchronous
             and hasattr(self, "_loop_runner")
             and not sys.is_finalizing()
+            and self._loop_runner.is_started()
         ):
-            self.close()
+            try:
+                running_loop = asyncio.get_running_loop()
+            except RuntimeError:
+                running_loop = None
+
+            if running_loop is not None and running_loop is self.loop.asyncio_loop:
+                # close() waits for cleanup on this loop and may join its thread.
+                threading.Thread(target=self.close, daemon=True).start()
+            else:
+                self.close()
 
     def __repr__(self):
         return "Gateway<%s>" % self.address
