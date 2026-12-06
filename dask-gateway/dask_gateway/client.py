@@ -3,6 +3,7 @@ import atexit
 import enum
 import logging
 import os
+import socket
 import ssl
 import sys
 import tempfile
@@ -241,6 +242,34 @@ def _get_default_request_kwargs(scheme):
     return {"proxy": proxy, "proxy_auth": proxy_auth}
 
 
+class _SyncResolver(aiohttp.abc.AbstractResolver):
+    """Blocking DNS resolver fallback for interpreter shutdown.
+
+    CPython's ``concurrent.futures.thread._python_exit`` atexit handler can run
+    before ``cleanup_lingering_clusters``, shutting down thread pool executors
+    and causing ``aiohttp``'s default ``ThreadedResolver`` to raise
+    ``RuntimeError`` when resolving hostnames. Calling ``socket.getaddrinfo``
+    synchronously avoids the thread pool so shutdown requests still succeed.
+    """
+
+    async def resolve(self, host, port=0, family=socket.AF_INET):
+        infos = socket.getaddrinfo(host, port, family=family, type=socket.SOCK_STREAM)
+        return [
+            {
+                "hostname": host,
+                "host": address[0],
+                "port": address[1],
+                "family": fam,
+                "proto": proto,
+                "flags": socket.AI_NUMERICHOST | socket.AI_NUMERICSERV,
+            }
+            for fam, _, proto, _, address in infos
+        ]
+
+    async def close(self):
+        pass
+
+
 class Gateway:
     """A client for a Dask Gateway Server.
 
@@ -392,15 +421,40 @@ class Gateway:
             self._session = aiohttp.ClientSession(
                 cookie_jar=aiohttp.CookieJar(unsafe=True)
             )
-        session = self._session
 
-        resp = await session.request(method, url, json=json, **self._request_kwargs)
+        async def _send(headers=None):
+            kwargs = self._request_kwargs
+            if headers is not None:
+                kwargs = {**kwargs, "headers": headers}
+            try:
+                return await self._session.request(method, url, json=json, **kwargs)
+            except RuntimeError as exc:
+                # During interpreter shutdown, CPython's thread-pool atexit
+                # handler may have already shut down executors, breaking
+                # aiohttp's default ThreadedResolver. Retry once with a
+                # synchronous DNS resolver while preserving session cookies.
+                connector = self._session.connector
+                using_sync = connector is not None and isinstance(
+                    getattr(connector, "_resolver", None), _SyncResolver
+                )
+                if using_sync or not (
+                    "shutdown" in str(exc).lower() or sys.is_finalizing()
+                ):
+                    raise
+                old_session = self._session
+                cookie_jar = old_session.cookie_jar
+                self._session = aiohttp.ClientSession(
+                    connector=aiohttp.TCPConnector(resolver=_SyncResolver()),
+                    cookie_jar=cookie_jar,
+                )
+                await old_session.close()
+                return await self._session.request(method, url, json=json, **kwargs)
+
+        resp = await _send()
 
         if resp.status == 401:
             headers, context = self.auth.pre_request(resp)
-            resp = await session.request(
-                method, url, json=json, headers=headers, **self._request_kwargs
-            )
+            resp = await _send(headers=headers)
             self.auth.post_response(resp, context)
 
         if resp.status >= 400:
