@@ -1,4 +1,5 @@
 import asyncio
+import concurrent.futures.thread
 import time
 import warnings
 
@@ -6,8 +7,14 @@ import aiohttp
 import dask
 import pytest
 import yarl
+from aiohttp import web
 from dask_gateway.auth import BasicAuth, JupyterHubAuth, KerberosAuth, get_auth
-from dask_gateway.client import Gateway, GatewayCluster, cleanup_lingering_clusters
+from dask_gateway.client import (
+    Gateway,
+    GatewayCluster,
+    _SyncResolver,
+    cleanup_lingering_clusters,
+)
 
 from .utils_test import temp_gateway
 
@@ -436,3 +443,102 @@ async def test_GatewayCluster_cleanup_atexit():
             # No cluster running
             clusters = await gateway.list_clusters()
             assert not clusters
+
+
+async def test_gateway_request_sync_dns_fallback_after_executor_shutdown(monkeypatch):
+    """Ensure Gateway._request falls back to synchronous DNS when executors are shut down."""
+    deleted = []
+    seen_cookies = []
+
+    async def handle_list(request):
+        resp = web.json_response({})
+        resp.set_cookie("dask_gw_sid", "cookie-42")
+        return resp
+
+    async def handle_delete(request):
+        seen_cookies.append(request.cookies.get("dask_gw_sid"))
+        if (
+            "Authorization" not in request.headers
+            and request.cookies.get("dask_gw_sid") != "cookie-42"
+        ):
+            return web.Response(status=401)
+        deleted.append(request.match_info["name"])
+        return web.Response(status=204)
+
+    app = web.Application()
+    app.router.add_get("/api/v1/clusters/", handle_list)
+    app.router.add_delete("/api/v1/clusters/{name}", handle_delete)
+    runner = web.AppRunner(app)
+    await runner.setup()
+    site = web.TCPSite(runner, "127.0.0.1", 0)
+    await site.start()
+    port = site._server.sockets[0].getsockname()[1]
+
+    gw_auth = Gateway(
+        address=f"http://localhost:{port}",
+        auth=BasicAuth(username="alice", password="pw"),
+        asynchronous=True,
+    )
+    gw_cookie = Gateway(address=f"http://localhost:{port}", asynchronous=True)
+
+    try:
+        # Establish a session cookie before simulating interpreter executor shutdown.
+        await gw_cookie._clusters()
+        cookie_jar = gw_cookie._session.cookie_jar
+        await gw_cookie._session.close()
+        gw_cookie._session = aiohttp.ClientSession(cookie_jar=cookie_jar)
+
+        monkeypatch.setattr(concurrent.futures.thread, "_shutdown", True)
+
+        await gw_auth._stop_cluster("cluster-auth")
+        await gw_cookie._stop_cluster("cluster-cookie")
+
+        assert deleted == ["cluster-auth", "cluster-cookie"]
+        assert seen_cookies[-1] == "cookie-42"
+        assert isinstance(gw_auth._session.connector._resolver, _SyncResolver)
+        assert isinstance(gw_cookie._session.connector._resolver, _SyncResolver)
+    finally:
+        await gw_auth._cleanup()
+        await gw_cookie._cleanup()
+        await runner.cleanup()
+
+
+async def test_cleanup_lingering_clusters_after_executor_shutdown(monkeypatch):
+    """Ensure cluster shutdown still sends DELETE after executor shutdown."""
+    deleted = []
+
+    async def handle_delete(request):
+        deleted.append(request.match_info["name"])
+        return web.Response(status=204)
+
+    app = web.Application()
+    app.router.add_delete("/api/v1/clusters/{name}", handle_delete)
+    runner = web.AppRunner(app)
+    await runner.setup()
+    site = web.TCPSite(runner, "127.0.0.1", 0)
+    await site.start()
+    port = site._server.sockets[0].getsockname()[1]
+
+    gw = Gateway(address=f"http://localhost:{port}", asynchronous=True)
+    cluster = GatewayCluster.__new__(GatewayCluster)
+    cluster.gateway = gw
+    cluster.name = "lingering-cluster-1"
+    cluster.shutdown_on_close = True
+    cluster.status = "running"
+    cluster._stop_task = None
+    cluster._start_task = None
+    cluster._watch_worker_status_task = None
+    cluster.scheduler_comm = None
+    cluster._clients = set()
+    GatewayCluster._instances.add(cluster)
+
+    try:
+        monkeypatch.setattr(concurrent.futures.thread, "_shutdown", True)
+        await cluster._stop_internal()
+        assert deleted == ["lingering-cluster-1"]
+        assert cluster.status == "closed"
+        assert cluster not in GatewayCluster._instances
+    finally:
+        GatewayCluster._instances.discard(cluster)
+        await gw._cleanup()
+        await runner.cleanup()
